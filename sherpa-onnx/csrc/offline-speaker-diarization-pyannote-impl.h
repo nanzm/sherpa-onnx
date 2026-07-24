@@ -53,6 +53,10 @@ using Int32RowVector = Eigen::Matrix<int32_t, 1, Eigen::Dynamic>;
 
 using Int32Pair = std::pair<int32_t, int32_t>;
 
+static constexpr int32_t kDiarizationProgressTotal = 1000;
+static constexpr int32_t kDiarizationSegmentationProgress = 500;
+static constexpr int32_t kDiarizationEmbeddingProgress = 450;
+
 class OfflineSpeakerDiarizationPyannoteImpl
     : public OfflineSpeakerDiarizationImpl {
  public:
@@ -96,7 +100,12 @@ class OfflineSpeakerDiarizationPyannoteImpl
       const float *audio, int32_t n,
       OfflineSpeakerDiarizationProgressCallback callback = nullptr,
       void *callback_arg = nullptr) const override {
-    std::vector<Matrix2D> segmentations = RunSpeakerSegmentationModel(audio, n);
+    bool cancelled = false;
+    std::vector<Matrix2D> segmentations = RunSpeakerSegmentationModel(
+        audio, n, callback, callback_arg, &cancelled);
+    if (cancelled) {
+      return {};
+    }
     // segmentations[i] is for chunk_i
     // Each matrix is of shape (num_frames, num_powerset_classes)
     if (segmentations.empty()) {
@@ -114,7 +123,10 @@ class OfflineSpeakerDiarizationPyannoteImpl
 
     if (labels.size() == 1) {
       if (callback) {
-        callback(1, 1, callback_arg);
+        if (callback(kDiarizationProgressTotal, kDiarizationProgressTotal,
+                     callback_arg) < 0) {
+          return {};
+        }
       }
 
       return HandleOneChunkSpecialCase(labels[0], n);
@@ -140,7 +152,11 @@ class OfflineSpeakerDiarizationPyannoteImpl
 
     Matrix2D embeddings =
         ComputeEmbeddings(audio, n, chunk_speaker_samples_list_pair.second,
-                          &valid_indexes, std::move(callback), callback_arg);
+                          &valid_indexes, callback, callback_arg,
+                          &cancelled);
+    if (cancelled) {
+      return {};
+    }
 
     if (valid_indexes.size() != chunk_speaker_samples_list_pair.second.size()) {
       std::vector<Int32Pair> chunk_speaker_pair;
@@ -191,6 +207,12 @@ class OfflineSpeakerDiarizationPyannoteImpl
 
     auto result = ComputeResult(final_labels);
 
+    if (callback &&
+        callback(kDiarizationProgressTotal, kDiarizationProgressTotal,
+                 callback_arg) < 0) {
+      return {};
+    }
+
     return result;
   }
 
@@ -234,8 +256,10 @@ class OfflineSpeakerDiarizationPyannoteImpl
     }
   }
 
-  std::vector<Matrix2D> RunSpeakerSegmentationModel(const float *audio,
-                                                    int32_t n) const {
+  std::vector<Matrix2D> RunSpeakerSegmentationModel(
+      const float *audio, int32_t n,
+      const OfflineSpeakerDiarizationProgressCallback &callback,
+      void *callback_arg, bool *cancelled) const {
     std::vector<Matrix2D> ans;
 
     const auto &meta_data = segmentation_model_.GetModelMetaData();
@@ -266,12 +290,19 @@ class OfflineSpeakerDiarizationPyannoteImpl
       Matrix2D m = ProcessChunk(buf.data());
 
       ans.push_back(std::move(m));
+      if (callback &&
+          callback(kDiarizationSegmentationProgress,
+                   kDiarizationProgressTotal, callback_arg) < 0) {
+        *cancelled = true;
+        return {};
+      }
 
       return ans;
     }
 
     int32_t num_chunks = (n - window_size) / window_shift + 1;
     bool has_last_chunk = ((n - window_size) % window_shift) > 0;
+    int32_t total_chunks = num_chunks + has_last_chunk;
 
     ans.reserve(num_chunks + has_last_chunk);
 
@@ -281,6 +312,14 @@ class OfflineSpeakerDiarizationPyannoteImpl
       Matrix2D m = ProcessChunk(p);
 
       ans.push_back(std::move(m));
+      int32_t processed_units =
+          (i + 1) * kDiarizationSegmentationProgress / total_chunks;
+      if (callback &&
+          callback(processed_units, kDiarizationProgressTotal, callback_arg) <
+              0) {
+        *cancelled = true;
+        return {};
+      }
     }
 
     if (has_last_chunk) {
@@ -290,6 +329,12 @@ class OfflineSpeakerDiarizationPyannoteImpl
       Matrix2D m = ProcessChunk(buf.data());
 
       ans.push_back(std::move(m));
+      if (callback &&
+          callback(kDiarizationSegmentationProgress,
+                   kDiarizationProgressTotal, callback_arg) < 0) {
+        *cancelled = true;
+        return {};
+      }
     }
 
     return ans;
@@ -478,7 +523,7 @@ class OfflineSpeakerDiarizationPyannoteImpl
       const std::vector<std::vector<Int32Pair>> &sample_indexes,
       std::vector<int32_t> *valid_indexes,
       OfflineSpeakerDiarizationProgressCallback callback,
-      void *callback_arg) const {
+      void *callback_arg, bool *cancelled) const {
     const auto &meta_data = segmentation_model_.GetModelMetaData();
     int32_t sample_rate = meta_data.sample_rate;
     Matrix2D ans(sample_indexes.size(), embedding_extractor_.Dim());
@@ -518,7 +563,14 @@ class OfflineSpeakerDiarizationPyannoteImpl
       k += 1;
 
       if (callback) {
-        callback(k, ans.rows(), callback_arg);
+        int32_t processed_units =
+            kDiarizationSegmentationProgress +
+            k * kDiarizationEmbeddingProgress / ans.rows();
+        if (callback(processed_units, kDiarizationProgressTotal,
+                     callback_arg) < 0) {
+          *cancelled = true;
+          return {};
+        }
       }
     }
 

@@ -49,8 +49,10 @@ struct OfflineSpeakerDiarizationConfig {
 
 class OfflineSpeakerDiarizationImpl;
 
+// Return a negative value from the callback to cancel processing. Zero and
+// positive values continue processing for backward compatibility.
 using OfflineSpeakerDiarizationProgressCallback = std::function<int32_t(
-    int32_t processed_chunks, int32_t num_chunks, void *arg)>;
+    int32_t processed_units, int32_t total_units, void *arg)>;
 
 class OfflineSpeakerDiarization {
  public:
